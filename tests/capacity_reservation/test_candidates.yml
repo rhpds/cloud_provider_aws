@@ -1,0 +1,208 @@
+---
+# Checks the candidate fallback of the capacity_reservation role: for each
+# candidate (instance type), in order, all the regions are tried.
+# agnosticd.core plugins are stubbed, no AWS access is needed.
+# Run: ansible-playbook tests/capacity_reservation/test_candidates.yml
+- name: Test capacity_reservation candidates
+  hosts: localhost
+  gather_facts: false
+  vars:
+    aws_access_key_id: fake
+    aws_secret_access_key: fake
+    agnosticd_aws_capacity_reservation_regions:
+    - r1
+    - r2
+    agnosticd_aws_capacity_reservations:
+      az1:
+      - instance_type: t3a.small
+        instance_count: 1
+        instance_platform: Linux/UNIX
+      workers1:
+      - instance_type: "{{ agnosticd_aws_capacity_reservation_candidate }}"
+        instance_count: 1
+        instance_platform: Linux/UNIX
+  tasks:
+  - name: Use a clean output dir and calls file
+    ansible.builtin.set_fact:
+      output_dir: "{{ lookup('ansible.builtin.env', 'TMPDIR', default='/tmp') }}/odcr-test-{{ 99999 | random }}"
+
+  - name: Create the output dir
+    ansible.builtin.file:
+      path: "{{ output_dir }}"
+      state: directory
+      mode: "0755"
+
+  # ---- 1. Without candidates: single attempt, previous behaviour -------
+  - name: Without candidates a single attempt is made
+    vars:
+      fake_odcr_calls_file: "{{ output_dir }}/calls-1"
+      fake_odcr_capacity:
+        r2: [t3a.small]
+        r1: []
+      agnosticd_aws_capacity_reservations:
+        az1:
+        - instance_type: t3a.small
+          instance_count: 1
+          instance_platform: Linux/UNIX
+    block:
+    - name: Run the role
+      ansible.builtin.include_role:
+        name: capacity_reservation
+      vars:
+        ACTION: provision
+
+    - name: Region from the second region, one call, no selected candidate
+      ansible.builtin.assert:
+        that:
+        - aws_region == 'r2'
+        - lookup('ansible.builtin.file', output_dir ~ '/calls-1').splitlines() | length == 1
+        - agnosticd_aws_capacity_reservation_selected_candidate is not defined
+
+  # ---- 2. Candidate order beats region order ---------------------------
+  # g7 only has capacity in r2, g6 in r1. Candidate g7 is tried over all
+  # regions first, so r2 + g7 wins even though r1 is the first region.
+  - name: Candidate order is the outer loop
+    vars:
+      fake_odcr_calls_file: "{{ output_dir }}/calls-2"
+      fake_odcr_capacity:
+        r1: [t3a.small, g6.2xlarge]
+        r2: [t3a.small, g7.2xlarge]
+      agnosticd_aws_capacity_reservation_candidates:
+      - g7.2xlarge
+      - g6.2xlarge
+    block:
+    - name: Run the role
+      ansible.builtin.include_role:
+        name: capacity_reservation
+      vars:
+        ACTION: provision
+
+    - name: Read the user-data
+      ansible.builtin.set_fact:
+        saved: "{{ lookup('ansible.builtin.file', output_dir ~ '/provision-user-data.yaml') | from_yaml }}"
+
+    - name: g7 in r2 is selected after a single attempt, and saved
+      ansible.builtin.assert:
+        that:
+        - aws_region == 'r2'
+        - agnosticd_aws_capacity_reservation_selected_candidate == 'g7.2xlarge'
+        - lookup('ansible.builtin.file', output_dir ~ '/calls-2').splitlines() | length == 1
+        - saved.agnosticd_aws_capacity_reservation_selected_candidate == 'g7.2xlarge'
+
+  # ---- 3. Fallback through candidates, stop at the first success -------
+  - name: Fall back to later candidates and stop after the first success
+    vars:
+      fake_odcr_calls_file: "{{ output_dir }}/calls-3"
+      fake_odcr_capacity:
+        r1: [t3a.small, g7e.2xlarge, g6e.2xlarge]
+        r2: [t3a.small, g6e.2xlarge]
+      agnosticd_aws_capacity_reservation_candidates:
+      - g7.2xlarge
+      - g6.2xlarge
+      - g7e.2xlarge
+      - g6e.2xlarge
+    block:
+    - name: Reset
+      ansible.builtin.set_fact:
+        aws_region: ''
+        agnosticd_aws_capacity_reservation_selected_candidate: ''
+
+    - name: Run the role
+      ansible.builtin.include_role:
+        name: capacity_reservation
+      vars:
+        ACTION: provision
+
+    - name: g7e is selected, g6e is never tried
+      ansible.builtin.assert:
+        that:
+        - aws_region == 'r1'
+        - agnosticd_aws_capacity_reservation_selected_candidate == 'g7e.2xlarge'
+        - lookup('ansible.builtin.file', output_dir ~ '/calls-3').splitlines() | length == 3
+        - "'g6e.2xlarge' not in lookup('ansible.builtin.file', output_dir ~ '/calls-3')"
+
+  # ---- 4. Nothing has capacity: clear failure --------------------------
+  - name: Fail when no candidate has capacity
+    vars:
+      fake_odcr_calls_file: "{{ output_dir }}/calls-4"
+      fake_odcr_capacity:
+        r1: [t3a.small]
+        r2: [t3a.small]
+      agnosticd_aws_capacity_reservation_candidates:
+      - g7.2xlarge
+      - g6.2xlarge
+    block:
+    - name: Reset
+      ansible.builtin.set_fact:
+        aws_region: ''
+        agnosticd_aws_capacity_reservation_selected_candidate: ''
+
+    - name: Run the role
+      ansible.builtin.include_role:
+        name: capacity_reservation
+      vars:
+        ACTION: provision
+
+    - name: Never reached
+      ansible.builtin.fail:
+        msg: The role should have failed
+
+    rescue:
+    - name: The failure names the candidates and regions
+      ansible.builtin.assert:
+        that:
+        - "'g7.2xlarge, g6.2xlarge' in ansible_failed_result.msg"
+        - "'r1, r2 for any' in ansible_failed_result.msg"
+        - lookup('ansible.builtin.file', output_dir ~ '/calls-4').splitlines() | length == 2
+
+  # ---- 5. A real error is not mistaken for "no capacity" ---------------
+  - name: A real error is raised, not retried with the next candidate
+    vars:
+      fake_odcr_calls_file: "{{ output_dir }}/calls-5"
+      fake_odcr_capacity:
+        __error__: InvalidParameterValue
+      agnosticd_aws_capacity_reservation_candidates:
+      - g7.2xlarge
+      - g6.2xlarge
+    block:
+    - name: Run the role
+      ansible.builtin.include_role:
+        name: capacity_reservation
+      vars:
+        ACTION: provision
+
+    - name: Never reached
+      ansible.builtin.fail:
+        msg: The role should have failed
+
+    rescue:
+    - name: Only the first candidate was tried
+      ansible.builtin.assert:
+        that:
+        - lookup('ansible.builtin.file', output_dir ~ '/calls-5').splitlines() | length == 1
+        - ansible_failed_result.msg is not search('could not be created in any')
+
+  # ---- 6. Re-run on an already deployed stack --------------------------
+  - name: A deployed stack gets its candidate back from user-data
+    vars:
+      fake_odcr_calls_file: "{{ output_dir }}/calls-6"
+      agnosticd_aws_capacity_reservation_candidates:
+      - g7.2xlarge
+      - g6.2xlarge
+    block:
+    - name: Reset, as in a fresh run on a deployed stack
+      ansible.builtin.set_fact:
+        stack_deployed: true
+        agnosticd_aws_capacity_reservation_selected_candidate: ''
+
+    - name: Run the role
+      ansible.builtin.include_role:
+        name: capacity_reservation
+      vars:
+        ACTION: provision
+
+    - name: The candidate is restored and no reservation is made
+      ansible.builtin.assert:
+        that:
+        - agnosticd_aws_capacity_reservation_selected_candidate == 'g7e.2xlarge'
+        - not lookup('ansible.builtin.file', output_dir ~ '/calls-6', errors='ignore')
