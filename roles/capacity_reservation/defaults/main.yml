@@ -5,3 +5,13 @@ agnosticd_aws_capacity_reservation_distinct: false
 agnosticd_aws_capacity_reservation_single_zone: false
 agnosticd_aws_capacity_reservation_regions:
 - "{{ aws_region }}"
+
+# Optional ordered list of candidates to try, for example instance types.
+# For each candidate, in order, all the regions are tried. The first candidate
+# for which the reservations can be created in one of the regions wins.
+# While a candidate is being tried it is available as
+# `agnosticd_aws_capacity_reservation_candidate`, so that
+# `agnosticd_aws_capacity_reservations` can use it. The winner is available
+# afterwards as `agnosticd_aws_capacity_reservation_selected_candidate`.
+# When empty (default), a single attempt is made, as before.
+agnosticd_aws_capacity_reservation_candidates: []

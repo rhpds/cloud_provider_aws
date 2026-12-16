@@ -1,0 +1,51 @@
+---
+# One attempt per candidate, included in a loop by create.yml.
+#
+# The loop cannot stop early, so once a candidate has succeeded the remaining
+# ones are no-ops: the reservation task is skipped, and so are the tasks that
+# act on its result. The guard is on the task, not on a block: a block's `when`
+# is evaluated again for each task in it, so it would turn false halfway.
+
+# agnosticd_odcr tries all the regions. When no region can host all the
+# reservations it fails with the message below; that is the only failure that
+# means "try the next candidate". Any other failure is a real error.
+# Do not rely on `failed` of the registered result: with failed_when it holds
+# the outcome of failed_when, so success is detected with `region`.
+- name: Create on-demand capacity reservations and save result
+  when: not _agnosticd_aws_capacity_reservation_succeeded | bool
+  agnosticd.core.agnosticd_odcr:
+    reservations: "{{ agnosticd_aws_capacity_reservations }}"
+    regions: "{{ agnosticd_aws_capacity_reservation_regions }}"
+    aws_access_key_id: "{{ aws_access_key_id }}"
+    aws_secret_access_key: "{{ aws_secret_access_key }}"
+    distinct: "{{ agnosticd_aws_capacity_reservation_distinct }}"
+    single_zone: "{{ agnosticd_aws_capacity_reservation_single_zone }}"
+  register: _r_agnosticd_aws_capacity_reservation_attempt
+  failed_when:
+  - _r_agnosticd_aws_capacity_reservation_attempt.failed | default(false)
+  - _r_agnosticd_aws_capacity_reservation_attempt.error | default('') != 'Reservations could not be created.'
+
+# The registered attempt is overwritten by the skipped iterations, so the
+# winning result is copied to r_agnosticd_aws_capacity_reservation (the name
+# the configs read) as soon as there is one.
+- name: Remember the candidate that succeeded
+  when: _r_agnosticd_aws_capacity_reservation_attempt.region | default('', true) != ''
+  ansible.builtin.set_fact:
+    r_agnosticd_aws_capacity_reservation: "{{ _r_agnosticd_aws_capacity_reservation_attempt }}"
+    _agnosticd_aws_capacity_reservation_succeeded: true
+
+- name: Remember which candidate was selected
+  when:
+  - _r_agnosticd_aws_capacity_reservation_attempt.region | default('', true) != ''
+  - agnosticd_aws_capacity_reservation_candidate | default('', true) != ''
+  ansible.builtin.set_fact:
+    agnosticd_aws_capacity_reservation_selected_candidate: "{{ agnosticd_aws_capacity_reservation_candidate }}"
+
+- name: Report that the candidate has no capacity
+  when:
+  - not _agnosticd_aws_capacity_reservation_succeeded | bool
+  - _r_agnosticd_aws_capacity_reservation_attempt.region | default('', true) == ''
+  ansible.builtin.debug:
+    msg: >-
+      Reservations could not be created in any region
+      for candidate '{{ agnosticd_aws_capacity_reservation_candidate | default('', true) or '(none)' }}'.

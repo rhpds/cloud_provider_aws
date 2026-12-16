@@ -143,6 +143,48 @@ For more info, see link:https://docs.aws.amazon.com/AWSCloudFormation/latest/Use
 
 When `instance_match_criteria` is set to `targeted`, the agnosticd config must support it and the ids must be used in the config, otherwise the reservation will not be used by the instances.
 
+=== Falling back across candidates (for example instance types) ===
+
+By default the role only falls back across regions. To also fall back across something else, typically instance types, set an ordered list of candidates. For each candidate, in order, all the regions are tried; the first candidate that can be reserved in one of the regions wins:
+
+----
+for candidate in candidates:
+  for region in regions:
+    if all the reservations fit: done
+----
+
+[source,yaml]
+.In agnosticv
+----
+agnosticd_aws_capacity_reservation_regions:
+  - us-east-1
+  - us-east-2
+agnosticd_aws_capacity_reservation_candidates: # <1>
+  - g7.2xlarge
+  - g6.2xlarge
+  - g7e.2xlarge
+agnosticd_aws_capacity_reservations:
+  workers1:
+    - instance_type: "{{ agnosticd_aws_capacity_reservation_candidate }}" # <2>
+      instance_count: 1
+      instance_platform: Linux/UNIX
+----
+<1> Most preferred first. Empty by default: a single attempt is made, as before.
+<2> The candidate being tried. Do not define this variable yourself.
+
+On success the role also sets, in addition to `aws_region`:
+
+[source,yaml]
+----
+agnosticd_aws_capacity_reservation_selected_candidate: g6.2xlarge
+----
+
+The selected candidate is saved in the user-data and restored when the role runs again for an already deployed stack. Use it later in the config, for example for the instance type of a machineset.
+
+WARNING: Make sure not to define `agnosticd_aws_capacity_reservation_candidate` or `agnosticd_aws_capacity_reservation_selected_candidate` as extra-vars (agnosticV): extra-vars take precedence over what the role sets. Define the candidates in a different variable and pass it to `agnosticd_aws_capacity_reservation_candidates`.
+
+If the reservations cannot be created for any candidate in any region, the role fails and lists the regions and candidates. Any other error (credentials, invalid instance type) fails the role immediately, without trying the next candidate.
+
 === Should i use open or targeted ? ===
 
 When you're in sandboxes, you can use `open`, and should not really care about `targeted`, as the only thing running in the sandbox will be the current provision.

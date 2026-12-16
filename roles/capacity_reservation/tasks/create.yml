@@ -12,18 +12,46 @@
   ansible.builtin.set_fact:
     aws_region: "{{ lookup('agnosticd.core.agnosticd_user_data', 'aws_region') }}"
 
+- name: Retrieve the selected candidate from user-data.yml
+  when:
+  - stack_deployed | bool
+  - agnosticd_aws_capacity_reservation_candidates | length > 0
+  - agnosticd_aws_capacity_reservation_selected_candidate | default('', true) == ''
+  ansible.builtin.set_fact:
+    agnosticd_aws_capacity_reservation_selected_candidate: >-
+      {{ lookup('agnosticd.core.agnosticd_user_data',
+      'agnosticd_aws_capacity_reservation_selected_candidate')
+      | default('', true) }}
+
 - name: Stack has not been deployed
   when: stack_deployed is not defined or not stack_deployed | bool
   block:
-  - name: Create on-demand capacity reservations and save result
-    agnosticd.core.agnosticd_odcr:
-      reservations: "{{ agnosticd_aws_capacity_reservations }}"
-      regions: "{{ agnosticd_aws_capacity_reservation_regions }}"
-      aws_access_key_id: "{{ aws_access_key_id }}"
-      aws_secret_access_key: "{{ aws_secret_access_key }}"
-      distinct: "{{ agnosticd_aws_capacity_reservation_distinct }}"
-      single_zone: "{{ agnosticd_aws_capacity_reservation_single_zone }}"
-    register: r_agnosticd_aws_capacity_reservation
+  - name: Reset the capacity reservation success flag
+    ansible.builtin.set_fact:
+      _agnosticd_aws_capacity_reservation_succeeded: false
+
+  # For each candidate, in order, create_candidate.yml tries all the regions.
+  # Without candidates, a single attempt is made with an empty candidate.
+  # The loop cannot stop early: once a candidate has succeeded, the remaining
+  # ones are skipped by the guard in create_candidate.yml.
+  - name: Try the capacity reservations, candidate by candidate
+    ansible.builtin.include_tasks: create_candidate.yml
+    loop: >-
+      {{ agnosticd_aws_capacity_reservation_candidates
+      if agnosticd_aws_capacity_reservation_candidates | length > 0
+      else [''] }}
+    loop_control:
+      loop_var: agnosticd_aws_capacity_reservation_candidate
+      label: "{{ agnosticd_aws_capacity_reservation_candidate | default('', true) or '(none)' }}"
+
+  - name: Fail if the capacity reservations could not be created
+    when: not _agnosticd_aws_capacity_reservation_succeeded | bool
+    ansible.builtin.fail:
+      msg: >-
+        Reservations could not be created in any of the regions
+        {{ agnosticd_aws_capacity_reservation_regions | join(', ') }}{{
+        ' for any of the candidates ' ~ (agnosticd_aws_capacity_reservation_candidates | join(', '))
+        if agnosticd_aws_capacity_reservation_candidates | length > 0 else '' }}
 
   - name: Set AZ and region
     ansible.builtin.set_fact:
@@ -51,3 +79,9 @@
     agnosticd.core.agnosticd_user_info:
       data:
         aws_availability_zone: "{{ r_agnosticd_aws_capacity_reservation.single_availability_zone }}"
+
+  - name: Save the selected candidate in user-data
+    when: agnosticd_aws_capacity_reservation_candidates | length > 0
+    agnosticd.core.agnosticd_user_info:
+      data:
+        agnosticd_aws_capacity_reservation_selected_candidate: "{{ agnosticd_aws_capacity_reservation_selected_candidate }}"
